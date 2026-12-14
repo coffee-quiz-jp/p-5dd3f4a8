@@ -60,7 +60,10 @@
         crossorigin="anonymous"></script>
 <script>
 (function () {
-  var BUILD = "532";                       // 中身を更新したら大きくする（sw.js の CACHE も揃える）
+  var BUILD = "535";                       // 中身を更新したら大きくする（sw.js の CACHE も揃える）
+  var APP_ID = "1ce0ea4515ffd41e";                         // app.enc の中身のしるし（encrypt.mjs が書く。手では書かない）
+  var ASSETS_ID = "c9feb19a774f7356";                      // assets.enc の中身のしるし（同上。写真が変わらない更新では前と同じ＝端末は写真を取り直さない）
+  var KEY_ID = "a76f4063";                         // 鍵のしるし＝app.enc のソルトの頭8桁（同上。予備では emergency.mjs が、その予備のものに書きかえる）
   window.__BUILD = BUILD;                 // アプリ内のフッターに出す（古い版を掴んでいないか確認用）
   window.__BATTLE_API = "https://bp-battle.blackapron1996.workers.dev";   // バリスタバトルのサーバー（battle-worker）。デプロイ後の URL に置き換える
 
@@ -92,6 +95,7 @@
   var KKEY  = "bp_key_v1";                // 解錠済みの鍵（この端末のみ）
   var CPRE  = "bp_compiled_";             // 変換済みコードのキャッシュ（中身のハッシュで管理）
   var ITER  = 310000;
+  var DATA  = "bp-data";                  // app.enc・assets.enc を端末に置くキャッシュ。名前に番号を付けない（sw.js が更新のたびに消すのは、番号つきのキャッシュだけ）
 
   var msg   = document.getElementById("bootmsg");
   var boot  = document.getElementById("boot");
@@ -113,7 +117,7 @@
     var u = new Uint8Array(buf);
     if (u.length < 33 || u[0] !== 66 || u[1] !== 80 || u[2] !== 69 || u[3] !== 49) // "BPE1"
       throw new Error("暗号化ファイルの形式が不正です");
-    return { salt: u.slice(4, 20), iv: u.slice(20, 32), ct: u.slice(32) };
+    return { salt: u.slice(4, 20), iv: u.slice(20, 32), ct: u.subarray(32) };
   }
   function deriveKey(pass, salt) {
     return crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"])
@@ -141,10 +145,207 @@
       } catch (e) {}
     });
   }
-  function decrypt(key, encBuf) {
+  /* .enc の形か（頭が BPE1）。通信で取ったもの・端末に置いたものを、使う前にここで見る */
+  function isEnc(buf) {
+    if (!buf || buf.byteLength < 33) return false;
+    var u = new Uint8Array(buf, 0, 4);
+    return u[0] === 66 && u[1] === 80 && u[2] === 69 && u[3] === 49;
+  }
+  function decryptBytes(key, encBuf) {
     var p = parseEnc(encBuf);
     return crypto.subtle.decrypt({ name: "AES-GCM", iv: p.iv }, key, p.ct)
-      .then(function (plain) { return new TextDecoder().decode(plain); });
+      .then(function (plain) { return new Uint8Array(plain); });
+  }
+  function hex(u, n) { var t = ""; for (var i = 0; i < n; i++) t += (u[i] < 16 ? "0" : "") + u[i].toString(16); return t; }
+  /* 中身のしるし（縮める前の中身の SHA-256 の頭16桁）。encrypt.mjs が index.html に書いた APP_ID・ASSETS_ID と同じ作り方 */
+  function idOf(u8) { return crypto.subtle.digest("SHA-256", u8).then(function (d) { return hex(new Uint8Array(d), 8); }); }
+
+  /* ---- 圧縮を戻す（2026-12-14：.enc の中身は gzip で縮めてある。本体 2.26MB → 約0.4MB） ----
+     ふつうはブラウザの DecompressionStream を使う。無い端末（iOS 16.3 以前）・失敗したときは、下の gunzipJS で戻す。
+     gunzipJS は、公開のたびに encrypt.mjs が「配るものそのものを戻して、元と同じになるか」を確かめる（印 inflate:start〜end の中を読む。印を消さない） */
+  /*inflate:start*/
+  function gunzipJS(src) {
+    var n = src.length, p = 10, flg = src[3], bad = function () { throw new Error("圧縮データが壊れています"); };
+    if (n < 18 || src[0] !== 31 || src[1] !== 139 || src[2] !== 8) bad();
+    if (flg & 4) p += 2 + (src[p] | (src[p + 1] << 8));
+    if (flg & 8) { while (p < n && src[p++]) {} }
+    if (flg & 16) { while (p < n && src[p++]) {} }
+    if (flg & 2) p += 2;
+    var size = (src[n - 4] | (src[n - 3] << 8) | (src[n - 2] << 16) | (src[n - 1] << 24)) >>> 0;   // 末尾の4バイト＝元の大きさ
+    var out = new Uint8Array(size), op = 0, bb = 0, bc = 0, i;
+    var bits = function (k) { while (bc < k) { bb |= src[p++] << bc; bc += 8; } var v = bb & ((1 << k) - 1); bb >>>= k; bc -= k; return v; };
+    /* 符号の長さの並び（lens[off]〜、cnt 個）から、引き表を作る。表の値＝(記号 << 4) | 符号の長さ。引くときは、次の m ビットをそのまま番号にする */
+    var build = function (lens, off, cnt) {
+      var count = new Uint16Array(16), next = new Uint16Array(16), m = 0, code = 0, j, l, c, r;
+      for (j = 0; j < cnt; j++) count[lens[off + j]]++;
+      count[0] = 0;
+      for (j = 15; j > 0; j--) if (count[j]) { m = j; break; }
+      for (j = 1; j <= m; j++) { code = (code + count[j - 1]) << 1; next[j] = code; }
+      var t = new Uint16Array(1 << m);
+      for (j = 0; j < cnt; j++) {
+        l = lens[off + j]; if (!l) continue;
+        c = next[l]++; r = 0;
+        for (var k = 0; k < l; k++) { r = (r << 1) | (c & 1); c >>= 1; }
+        for (; r < (1 << m); r += (1 << l)) t[r] = (j << 4) | l;
+      }
+      return { t: t, m: m };
+    };
+    var sym = function (h) {
+      while (bc < h.m) { bb |= src[p++] << bc; bc += 8; }
+      var e = h.t[bb & ((1 << h.m) - 1)], l = e & 15;
+      if (!l) bad();
+      bb >>>= l; bc -= l; return e >> 4;
+    };
+    var LB = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+    var LE = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+    var DB = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+    var DE = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+    var ORD = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+    var fixL = null, fixD = null, last, type, hl, hd;
+    do {
+      last = bits(1); type = bits(2);
+      if (type === 0) {                    // 縮めていないかたまり：バイトの境目まで捨てて、そのまま写す
+        bc -= bc & 7; p -= bc >> 3; bb = 0; bc = 0;
+        var len = src[p] | (src[p + 1] << 8); p += 4;
+        if (p + len > n || op + len > size) bad();
+        out.set(src.subarray(p, p + len), op); op += len; p += len;
+        continue;
+      }
+      if (type === 1) {                    // 決まった符号
+        if (!fixL) {
+          var fl = new Uint8Array(320);
+          for (i = 0; i < 144; i++) fl[i] = 8;
+          for (; i < 256; i++) fl[i] = 9;
+          for (; i < 280; i++) fl[i] = 7;
+          for (; i < 288; i++) fl[i] = 8;
+          for (; i < 320; i++) fl[i] = 5;
+          fixL = build(fl, 0, 288); fixD = build(fl, 288, 32);
+        }
+        hl = fixL; hd = fixD;
+      } else if (type === 2) {             // そのかたまり用の符号
+        var hlit = bits(5) + 257, hdist = bits(5) + 1, hclen = bits(4) + 4, cl = new Uint8Array(19), ls = new Uint8Array(hlit + hdist);
+        for (i = 0; i < hclen; i++) cl[ORD[i]] = bits(3);
+        var hc = build(cl, 0, 19);
+        for (i = 0; i < hlit + hdist;) {
+          var s = sym(hc), rep = 0, val = 0;
+          if (s < 16) { ls[i++] = s; continue; }
+          if (s === 16) { if (!i) bad(); val = ls[i - 1]; rep = 3 + bits(2); }
+          else if (s === 17) rep = 3 + bits(3);
+          else rep = 11 + bits(7);
+          if (i + rep > hlit + hdist) bad();
+          while (rep--) ls[i++] = val;
+        }
+        hl = build(ls, 0, hlit); hd = build(ls, hlit, hdist);
+      } else bad();
+      for (;;) {
+        var c = sym(hl);
+        if (c < 256) { if (op >= size) bad(); out[op++] = c; continue; }
+        if (c === 256) break;
+        c -= 257; if (c > 28) bad();
+        var ln = LB[c] + bits(LE[c]), d = sym(hd);
+        if (d > 29) bad();
+        var dist = DB[d] + bits(DE[d]);
+        if (dist > op || op + ln > size) bad();
+        for (var q = op - dist, end = op + ln; op < end;) out[op++] = out[q++];
+      }
+    } while (!last);
+    if (op !== size) bad();
+    return out;
+  }
+  /*inflate:end*/
+  /* 開いた中身が gzip（頭が 1f 8b）なら戻す。そうでなければ そのまま（2026-12-14 より前の形＝縮めていない .enc も開ける） */
+  function unpack(u8) {
+    if (!(u8.length > 18 && u8[0] === 31 && u8[1] === 139)) return Promise.resolve(u8);
+    var js = function () { return gunzipJS(u8); };
+    if (typeof DecompressionStream === "function") {
+      try {
+        return new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer()
+          .then(function (b) {
+            /* 戻した大きさを、gzip の末尾の4バイト（元の大きさ）と比べる。ちがえば、下の gunzipJS でやり直す（ブラウザの戻し方が、黙って短いものを返したとき） */
+            var n = u8.length, size = (u8[n - 4] | (u8[n - 3] << 8) | (u8[n - 2] << 16) | (u8[n - 1] << 24)) >>> 0;
+            return b.byteLength === size ? new Uint8Array(b) : js();
+          }).catch(js);
+      } catch (e) {}
+    }
+    return Promise.resolve().then(js);
+  }
+
+  /* ---- 端末に置いた .enc（キャッシュ "bp-data"。2026-12-14） ----
+     名前：「app.enc?v=番号.中身のしるし.鍵のしるし」「assets.enc?v=中身のしるし.鍵のしるし」。
+     置くときの名前は、index.html に書いてある しるし ではなく、**取ったものを開いて、その中身から作る**（＝名前と中身が食い違うものは、端末に存在しない）。
+     探すときの名前は、index.html の番号と しるし から作る。ぴったり同じ名前のものがあれば、通信しないでそれを使う。
+       ・配信が古いものを返した／番号を使い回した／しるしが書かれていない → 名前が合わないので、通信で取り直す（古い中身が出続けることは無い）
+       ・どの場合も、開けたものは端末に置いてあるので、電波が無いときは「手元にある版」で開ける
+     どの操作も、失敗したら「無かった」ことにして先へ進む（置けない端末は、前と同じく毎回通信で取るだけ） */
+  function dataCache() {
+    try { return window.caches ? caches.open(DATA).catch(function () { return null; }) : Promise.resolve(null); }
+    catch (e) { return Promise.resolve(null); }
+  }
+  function fromCache(url) {
+    return dataCache().then(function (c) { return c ? c.match(url) : null; })
+      .then(function (r) { return r ? r.arrayBuffer() : null; })
+      .then(function (b) { return isEnc(b) ? b : null; }).catch(function () { return null; });
+  }
+  /* 置けたら true */
+  function toCache(url, buf) {
+    return dataCache().then(function (c) {
+      if (!c) return false;
+      return c.put(url, new Response(buf, { headers: { "content-type": "application/octet-stream" } })).then(function () { return true; });
+    }).catch(function () { return false; });
+  }
+  function dropCache(url) {
+    return dataCache().then(function (c) { return c ? c.delete(url) : null; }).catch(function () {});
+  }
+  /* 1つのキャッシュの中の name（app.enc か assets.enc。?v= のちがいは問わない）を、新しく置いた順に全部返す */
+  function namedIn(c, name) {
+    return c.keys().then(function (ks) {
+      ks = ks.filter(function (k) { return new URL(k.url).pathname.split("/").pop() === name; }).reverse();
+      /* 本体は、名前の番号（app.enc?v=番号.中身のしるし.鍵のしるし）の大きい順に並べ直す。keys() が「置いた順」で返らない端末でも、新しい版が先になる。
+         番号が同じもの・番号の無い名前（前の形）は、上の並び（新しく置いた順）のまま、後ろへ */
+      if (name === "app.enc") {
+        ks = ks.map(function (k, i) { var m = /[?&]v=(\d+)\.[0-9a-f]{16}\.[0-9a-f]{8}$/.exec(k.url); return { k: k, n: m ? +m[1] : -1, i: i }; })
+          .sort(function (a, b) { return (b.n - a.n) || (a.i - b.i); }).map(function (o) { return o.k; });
+      }
+      return Promise.all(ks.map(function (k) { return c.match(k).then(function (r) { return r ? r.arrayBuffer() : null; }); }));
+    });
+  }
+  /* 版ちがいでもよいので、端末にある name を全部返す（新しいものが先）。通信できないときに、手元の版で開くため。
+     先に "bp-data"、そのあと ほかのキャッシュ（前の形〜BUILD 534 のサービスワーカーが、番号つきのキャッシュに置いた .enc）。
+     前の形から切り替わる数秒のあいだは、新しいサービスワーカーが「前の .enc を "bp-data" へ写す → 番号つきのキャッシュを消す」の途中なので、
+     どちらか片方にしか無い瞬間がある。両方を見れば、見失わない */
+  function anyCached(name) {
+    var inData = dataCache().then(function (c) { return c ? namedIn(c, name) : []; }).catch(function () { return []; });
+    var inOthers = Promise.resolve().then(function () { return window.caches ? caches.keys() : []; }).then(function (names) {
+      return Promise.all(names.filter(function (n) { return n !== DATA; }).reverse().map(function (n) {
+        return caches.has(n).then(function (h) { return h ? caches.open(n) : null; })
+          .then(function (c) { return c ? namedIn(c, name) : []; }).catch(function () { return []; });
+      }));
+    }).then(function (lists) { return [].concat.apply([], lists); }).catch(function () { return []; });
+    return Promise.all([inData, inOthers]).then(function (a) {
+      return a[0].concat(a[1]).filter(isEnc);
+    }).catch(function () { return []; });
+  }
+  /* 片づけ：いま使った2つが端末に置けているときだけ、ほかの版を消す（置けていないうちは、前の版を「通信できないとき用」に残す） */
+  function tidy(urls) {
+    return dataCache().then(function (c) {
+      if (!c) return;
+      var want = urls.map(function (u) { return new URL(u, location.href).href; });
+      return c.keys().then(function (ks) {
+        var have = ks.map(function (k) { return k.url; });
+        if (!want.every(function (w) { return have.indexOf(w) >= 0; })) return;
+        return Promise.all(ks.filter(function (k) { return want.indexOf(k.url) < 0; }).map(function (k) { return c.delete(k); }));
+      });
+    }).catch(function () {});
+  }
+  /* 通信で取る。200 でも .enc でないもの（Wi-Fi のログイン画面など）は、取れなかったのと同じに扱う（手元の版で開けるように） */
+  function fromNet(url, fresh) {
+    return fetch(url, fresh ? { cache: "reload" } : undefined).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.arrayBuffer();
+    }).then(function (b) {
+      if (!isEnc(b)) throw new Error("NOT-ENC");
+      return b;
+    });
   }
   function pruneCompiled(keep) {
     try {
@@ -191,73 +392,154 @@
       if (!(window.crypto && crypto.subtle))
         return fail("この環境では暗号機能が使えません（HTTPSで開いてください）");
 
-      /* URLに版番号を付ける。付けないと古いキャッシュがそのまま返ってきて、
-         中身だけ前のまま…という状態になる */
-      var q = "?v=" + BUILD;
-      var res1, res2;
-      try {
-        res1 = await fetch("app.enc" + q);
-        res2 = await fetch("assets.enc" + q);
-      } catch (e0) {
-        throw new Error("データを取得できませんでした。電波のある場所で一度開くと、以後はオフラインでも使えます");
-      }
-      if (!res1.ok || !res2.ok) throw new Error("データを取得できませんでした（" + (res1.ok ? res2.status : res1.status) + "）");
-      /* 初回インストール時はまだ Service Worker が無く、この fetch はSWのキャッシュ保存を通らない。
-         そのため取得できたものをここで自分でオフライン用キャッシュに書いておく
-         （キャッシュ名は sw.js の CACHE と同じ規則。キーは版無しの app.enc にして、SW側の
-           ignoreSearch 照合と揃える）。SW経由のときは二重に同じものを書くだけで害は無い */
-      try {
-        if (window.caches) {
-          var c1 = res1.clone(), c2 = res2.clone();
-          caches.open("bp-cache-v" + BUILD).then(function (c) {
-            c.put("app.enc", c1).catch(function () {});
-            c.put("assets.enc", c2).catch(function () {});
-          }).catch(function () {});
+      /* .enc を1つ用意する。順に：
+           ① 端末に置いた、ぴったり同じ名前のもの（通信しない。ふだんの起動はここで終わる）
+           ② 通信で取る（更新のあと・はじめて開くとき）
+           ③ 通信できないときは、端末にある別の版（手元の版で開く。起動できないよりよい）。新しいものが先。開けなければ、次の候補（alts）を試す
+         ①で古い中身が出ることは無い：端末に置くときの名前は、置くものの中身から作る（上の説明）。index.html は毎回通信で確かめ、新しい番号・しるしを知る。
+         2026-10 までの不具合「更新しても古いデータが残る」は、版を見ないで手元のものを先に使っていたのが原因。
+         返すもの：{ url, name, buf, from, alts }　from は "cache"（①）・"net"（②）・"old"（③）。name＝端末に置いてある名前（分かるときだけ） */
+      async function getEnc(name, ver) {
+        var url = name + "?v=" + ver;
+        var hit = await fromCache(url);
+        if (hit) return { url: url, name: url, buf: hit, from: "cache", alts: [] };
+        try { return { url: url, name: null, buf: await fromNet(url), from: "net", alts: [] }; }
+        catch (e) {
+          var old = await anyCached(name);
+          if (old.length) return { url: url, name: null, buf: old[0], from: "old", alts: old.slice(1) };
+          throw new Error(/^HTTP /.test(e && e.message) ? "データを取得できませんでした（" + e.message.slice(5) + "）"
+            : "データを取得できませんでした。電波のある場所で一度開くと、以後はオフラインでも使えます");
         }
-      } catch (e1) {}
-      var appEnc = await res1.arrayBuffer();
-      var assetsEnc = await res2.arrayBuffer();
-      var salt = parseEnc(appEnc).salt;
+      }
+      /* X を key で開く。開けないとき：
+           ・手元の別の版（③）なら、次の候補を同じ鍵で試す
+           ・1回だけ、ブラウザの控えを使わずに通信で取り直して開く（X ごとに1回。again がその印）。
+             端末に置いたものが壊れていたとき／通信で取ったものが、配信の切り替わりの途中の古い返事・壊れた返事だったとき の戻り道。
+             取り直したもので開けたら、壊れていた方を端末から消す
+           ・取り直しもできず、①だったら、手元の別の版を試す
+           ・写真（more）は、取り直したものが開けないときも、手元の別の版を同じ鍵で試す（鍵は、本体を開けたもの＝確かめ済み）。
+             本体では、これをしない：通信で取った本体が開けない＝合言葉が変わった、なので、手元の前の版で黙って開かずに、合言葉を聞く
+         返すもの：{ X, bytes }（開けなければ bytes は null。X は、通信で取り直せていれば取り直した方） */
+      async function open(X, key, name, more) {
+        var first = async function (list) {
+          for (var i = 0; i < list.length; i++) { try { return { buf: list[i], bytes: await decryptBytes(key, list[i]) }; } catch (e) {} }
+          return null;
+        };
+        var asOld = function (t) { return { X: { url: X.url, name: null, buf: t.buf, from: "old", alts: [] }, bytes: t.bytes }; };
+        var t = await first([X.buf]);
+        if (t) return { X: X, bytes: t.bytes };
+        if (X.from === "old") { t = await first(X.alts); if (t) return asOld(t); }
+        var Y = null;
+        if (!X.again) {
+          X.again = true;
+          try { Y = { url: X.url, name: null, buf: await fromNet(X.url, true), from: "net", alts: [], again: true }; } catch (e2) {}
+        }
+        if (Y) {
+          t = await first([Y.buf]);
+          if (t) { if (X.from === "cache") dropCache(X.url); return { X: Y, bytes: t.bytes }; }
+          if (!more) return { X: Y, bytes: null };
+        }
+        if (X.from === "cache" || (more && X.from === "net")) { t = await first(await anyCached(name)); if (t) return asOld(t); }
+        return { X: Y || X, bytes: null };
+      }
+      var saltOf = function (X) { return parseEnc(X.buf).salt; };
+      /* 写真の名前の版＝中身のしるし＋鍵のしるし（いま使う app.enc のソルトの頭）。合言葉を変えるとソルトが変わるので、前の鍵のものと名前が重ならない */
+      var averOf = function (X) { return ASSETS_ID + "." + hex(saltOf(X), 4); };
+      /* 本体の名前の版＝番号＋中身のしるし＋鍵のしるし。番号だけにしない：同じ番号で中身のちがうものを出し直しても（戻して出し直す・打ちまちがい）、
+         名前が変わるので取り直す。鍵のしるしが入っているので、合言葉を変えたあとに前の鍵のものを使うことも無い */
+      var APP_VER = BUILD + "." + APP_ID + "." + KEY_ID;
+
+      var A = await getEnc("app.enc", APP_VER);
+      /* 写真は先に取り始める（合言葉を入れているあいだに届く）。端末にあれば、すぐ終わる */
+      var aver = averOf(A), Sp = getEnc("assets.enc", aver);
+      Sp.catch(function () {});
 
       /* 鍵の用意：保存済みならそれを使い、なければ合言葉から導出。
-         復号に失敗したら（合言葉違い・変更後など）入力し直し。 */
+         開けなかったら（合言葉違い・変更後など）入力し直し。 */
       var key = await importStoredKey();
-      var assetsText = null, errText = "", typed = false;
-      for (;;) {
-        if (!key) {
-          var pass = await askPass(errText);
-          say("確認しています…");
-          key = await deriveKey(pass, salt);
-          typed = true;   // ここから先の失敗は「入力した合言葉が違う」
-        }
-        try { assetsText = await decrypt(key, assetsEnc); break; }
-        catch (e) {
-          try { localStorage.removeItem(KKEY); } catch (e2) {}
-          /* 保存済みの鍵が合わなかっただけ（合言葉変更後の初回など）なら
-             エラー表示なしで入力を求める。入力した合言葉が違ったときだけ表示する */
-          key = null; errText = typed ? "合言葉が違います" : "";
+      var appPack = null, errText = "", r;
+      if (key) {
+        r = await open(A, key, "app.enc"); A = r.X; appPack = r.bytes;
+        if (!appPack) {
+          /* 端末に置いたものが開けず、取り直しもできなかった（電波が無い）：置いたものが壊れているのか、鍵が古いのかが分からない。
+             ここで合言葉を聞いても、壊れたものが相手では確かめられないので、聞かずに知らせる（鍵は消さない。電波が戻れば取り直して開く） */
+          if (A.from !== "net") throw new Error("データを開けませんでした。電波のある場所で、もう一度開いてください");
+          /* 通信で取ったものが、保存済みの鍵で開けない＝鍵が古い（合言葉変更後の初回など）。
+             エラー表示なしで入力を求める。入力した合言葉が違ったときだけ表示する。
+             保存済みの鍵は、ここでは消さない（新しい合言葉で開けたときに、下の storeKey が上書きする）。
+             ここで消すと、合言葉を入れずに閉じて電波の無い所で開き直したとき・取ったものが壊れていただけのときに、手元の版も開けなくなる。
+             残しても、新しい中身は前の鍵では開けないので、合言葉の差し替えの効き目は変わらない */
+          key = null;
         }
       }
+      while (!appPack) {
+        var pass = await askPass(errText);
+        say("確認しています…");
+        /* 鍵は、合言葉と、相手のファイルのソルトから作る。まだ試していないソルトが相手にあるあいだ、作り直して試す（多くて4回）：
+             ・取り直したら、ソルトのちがうファイルが来た（合言葉の差し替えの最中）
+             ・電波が無く、手元の版が相手（③）で、候補によってソルトがちがう（前の合言葉のもの・今の合言葉のものが混ざっている） */
+        var tried = {};
+        for (var round = 0; round < 4 && !appPack; round++) {
+          var cand = [A.buf].concat(A.alts || []), next = null, sx = "";
+          /* いまの鍵（index.html の KEY_ID）のファイルが相手の中にあれば、そのソルトだけを試す（前の合言葉で、手元に残った前の鍵の版を開かない）。
+             無ければ（しるしの無い入口・配信の切り替わりの途中・手元に前の鍵の版しか無い）、ソルトのちがうものを順に試す */
+          var cur = KEY_ID ? cand.filter(function (b) { return hex(parseEnc(b).salt, 4) === KEY_ID; }) : [];
+          if (cur.length) cand = cur;
+          for (var ci = 0; ci < cand.length && !next; ci++) { sx = hex(parseEnc(cand[ci]).salt, 16); if (!tried[sx]) next = cand[ci]; }
+          if (!next) break;   // どのソルトでも開けない
+          tried[sx] = 1;
+          key = await deriveKey(pass, parseEnc(next).salt);
+          r = await open(A, key, "app.enc"); A = r.X; appPack = r.bytes;
+        }
+        /* 通信で取ったものが相手なら、開けない＝合言葉が違う。手元の版が相手（電波なし）のときは、合言葉が合っていても、その鍵の版が手元に無いことがある */
+        if (!appPack) { key = null; errText = A.from === "net" ? "合言葉が違います" : "開けませんでした。合言葉を確かめるか、電波のある場所で開いてください"; }
+      }
       await storeKey(key);
+      var appBytes = await unpack(appPack);
+      appPack = null;
 
-      run(assetsText);          // window.__IMG を定義
-      assetsText = null;
+      if (averOf(A) !== aver) { aver = averOf(A); Sp = getEnc("assets.enc", aver); }
+      var S = await Sp;
+      r = await open(S, key, "assets.enc", true); S = r.X;
+      if (!r.bytes) throw new Error("写真のデータを開けませんでした。電波のある場所で、もう一度開いてください");
+      var assetsBytes = await unpack(r.bytes);
+      r = null;
+
+      /* 通信で取って開けたものは、端末に置く。名前は、開いた中身のしるしと、そのファイルのソルトから作る（index.html に書いてある しるし は使わない）。
+         → index.html の しるし と合っていれば、次からは通信しない。合っていなければ（配信の切り替わりの途中・前の形のサービスワーカーが返した古いもの・
+           しるしの書きもれ など）、次も通信で取りに行く。どちらの場合も、電波が無いときは、置いたもので開ける */
+      var keep = function (X, bytes, nameOf) {
+        if (X.from !== "net") return Promise.resolve();
+        return idOf(bytes).then(function (id) {
+          var n = nameOf(id, hex(saltOf(X), 4));
+          return toCache(n, X.buf).then(function (ok) { if (ok) X.name = n; });
+        }).catch(function () {});
+      };
+      var kA = keep(A, appBytes, function (id, k) { return "app.enc?v=" + BUILD + "." + id + "." + k; });
+      var kS = keep(S, assetsBytes, function (id, k) { return "assets.enc?v=" + id + "." + k; });
+
+      run(new TextDecoder().decode(assetsBytes));          // window.__IMG を定義
+      assetsBytes = null;
 
       say("問題データを準備中…");
       /* app.enc の中身は変換済みのJS（手元で esbuild にかけたもの）。
          以前はここでJSXをBabelに変換させていたが、
          ①初回20秒の待ち ②変換結果1.4MBをlocalStorageに常駐 ③3つ目のCDN依存
          がまとめて消えるので、変換は手元で済ませる方式にした（2026-09-09） */
-      var src = await decrypt(key, appEnc);
+      var src = new TextDecoder().decode(appBytes);
+      appBytes = null;
       pruneCompiled(null);   // 旧方式が残した bp_compiled_* を掃除する
       run(src);
       boot.remove();
+      /* 片づけ：今回使った2つが端末に置いてあると分かっているときだけ、ほかを消す */
+      Promise.all([kA, kS]).then(function () { return A.name && S.name ? tidy([A.name, S.name]) : null; }).catch(function () {});
     } catch (e) {
       fail(String(e && e.message ? e.message : e));
     }
   })();
 
-  if ("serviceWorker" in navigator && location.protocol === "https:") {
+  /* 127.0.0.1 は、手元の確かめ（s41・s63・s64）が公開版と同じ流れで動くように */
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "127.0.0.1")) {
     window.addEventListener("load", function () {
       navigator.serviceWorker.register("sw.js").catch(function () {});
     });
