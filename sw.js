@@ -6,7 +6,7 @@
    それまで（v60〜）は、ここで .enc をネット優先で取り、版を見ない名前で保存していた（開くたびに 10MB を書き直し、更新のたびに全部を取り直していた）。
    もっと前（〜BUILD 35）は、版を見ないでキャッシュ優先だったので、内容を更新しても端末に古いデータが残り続けた。
    いまの形は「キャッシュ優先」だが、名前に版が入っているので、古い中身が出ることは無い（index.html は下のとおり毎回ネット優先）。 */
-const CACHE = "bp-cache-v550";
+const CACHE = "bp-cache-v553";
 const DATA = "bp-data";   // index.html が .enc を置くキャッシュ。ここでは「消さない」だけ
 const LOCAL = ["./index.html", "./manifest.webmanifest",
                "./icon-180.png", "./icon-192.png", "./icon-512.png", "./icon-512-maskable.png"];
