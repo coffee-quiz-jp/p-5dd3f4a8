@@ -11,6 +11,7 @@ URLを知られても、合言葉を知らない人には中身（問題文・�
 | `index.html` | 起動ページ。初回に合言葉を確認 → 復号 → 実行。鍵は端末内に保存され、2回目以降は即起動 |
 | `app.enc` | アプリ本体（変換済みJS）の暗号化データ |
 | `assets.enc` | 画像69点の暗号化データ |
+| `bgm-1.enc`〜`bgm-3.enc` | BGM の曲（3曲）を包んだデータ。アプリが、はじめて BGM を鳴らすときに読み込む（クレジットは このページの下） |
 | `manifest.webmanifest` / `sw.js` / `icon-*.png` | PWA設定・オフライン対応・アイコン |
 
 **平文のソース・画像と暗号化ツールは絶対に公開フォルダに置かないでください。**
@@ -43,3 +44,12 @@ URLを知られても、合言葉を知らない人には中身（問題文・�
 
 - 進捗（正誤・要注意タグ・カードの覚えた／まだ）は端末内保存。端末間で共有されません。
 - 初回起動はオンライン必須。以後は機内モードでも起動します（更新直後も、直前の版でオフライン起動できます）。
+
+## BGM の曲（クレジット）
+
+アプリの BGM には、次の3曲を使っています。音の大きさと ファイルの形式を、このアプリ用に変えています。
+
+- 曲："Backbay Lounge"・"Bossa Antigua"・"Samba Isobel"
+- 作者：Kevin MacLeod (incompetech.com)
+- Licensed under Creative Commons: By Attribution 4.0 License
+- http://creativecommons.org/licenses/by/4.0/
